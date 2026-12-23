@@ -83,11 +83,23 @@ $ docker run --rm -v /path/to/your/kubeconfig:/root/.kube/config alpine/kubectl 
 ## Build a specific kubectl version
 
 By default the image is built with the latest stable kubectl from https://dl.k8s.io/release/stable.txt.
-Set `KUBECTL_VERSION` to build another release, for example to refresh an older minor series:
+Set `KUBECTL_VERSION` to build another release, for example to refresh an older minor series.
+
+Build and load a single-platform image for local testing:
 
 ```console
-$ docker buildx build --pull --no-cache \
-    --platform linux/amd64,linux/arm64 \
+$ docker buildx build --pull --no-cache --load \
+    --platform linux/amd64 \
     --build-arg KUBECTL_VERSION=v1.36.8 \
     -t alpine/kubectl:1.36.8 kubectl/
+$ docker run --rm alpine/kubectl:1.36.8 version --client
+```
+
+Build and push a multi-platform image (only version tags, so `latest` is not overwritten):
+
+```console
+$ docker buildx build --pull --no-cache --push \
+    --platform linux/arm/v7,linux/arm64/v8,linux/arm/v6,linux/amd64,linux/ppc64le,linux/s390x \
+    --build-arg KUBECTL_VERSION=v1.36.8 \
+    -t alpine/kubectl:1.36.8 -t alpine/kubectl:1.36 kubectl/
 ```

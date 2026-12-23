@@ -1,10 +1,10 @@
 FROM alpine
 
-# Defaults to the latest stable release; set e.g. v1.36.8 to rebuild an older series.
-ARG KUBECTL_VERSION
-
 RUN apk upgrade --no-cache && \
     apk add --no-cache curl jq
+
+# Defaults to the latest stable release; set e.g. v1.36.8 to rebuild an older series.
+ARG KUBECTL_VERSION
 
 # Install kubectl
 RUN ARCH=$(uname -m) && \
