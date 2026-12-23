@@ -1,0 +1,173 @@
+name: kubectl image validation
+
+on:
+  push:
+    branches:
+      - ci/kubectl-validate
+    paths:
+      - kubectl/**
+      - .github/workflows/kubectl-validate.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRIVY_VERSION: v0.77.0
+  BASELINE_IMAGE: alpine/kubectl:1.36.4
+  IMAGE: kubectl-test:ci
+
+jobs:
+  validate:
+    name: ${{ matrix.arch }} / ${{ matrix.kubectl || 'default (stable)' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04,     kubectl: "" }
+          - { arch: amd64, runner: ubuntu-24.04,     kubectl: v1.36.4 }
+          - { arch: amd64, runner: ubuntu-24.04,     kubectl: v1.36.8 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, kubectl: "" }
+          - { arch: arm64, runner: ubuntu-24.04-arm, kubectl: v1.36.4 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, kubectl: v1.36.8 }
+    env:
+      ARCH: ${{ matrix.arch }}
+      KUBECTL_VERSION: ${{ matrix.kubectl }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Resolve expected kubectl version
+        id: expected
+        run: |
+          version="${KUBECTL_VERSION:-$(curl -fsSL https://dl.k8s.io/release/stable.txt)}"
+          echo "version=v${version#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build image (--pull --no-cache)
+        run: |
+          docker buildx build --pull --no-cache --load \
+            --platform "linux/${ARCH}" \
+            --build-arg "KUBECTL_VERSION=${KUBECTL_VERSION}" \
+            -t "${IMAGE}" kubectl/
+
+      - name: Verify image architecture
+        run: |
+          actual=$(docker image inspect --format '{{.Architecture}}' "${IMAGE}")
+          echo "image architecture: ${actual}"
+          test "${actual}" = "${ARCH}"
+
+      - name: Verify kubectl version and runtime behaviour
+        env:
+          EXPECTED: ${{ steps.expected.outputs.version }}
+        run: |
+          actual=$(docker run --rm "${IMAGE}" version --client --output=json | jq -r '.clientVersion.gitVersion')
+          echo "kubectl client: ${actual} (expected ${EXPECTED})"
+          test "${actual}" = "${EXPECTED}"
+          docker run --rm "${IMAGE}" version --client
+          docker run --rm "${IMAGE}" --help > /dev/null
+          docker run --rm "${IMAGE}" > /dev/null
+          docker run --rm --entrypoint curl "${IMAGE}" --version
+          docker run --rm --entrypoint jq "${IMAGE}" --version
+          echo '{"ok":true}' | docker run --rm -i --entrypoint jq "${IMAGE}" -e .ok
+          docker run --rm --entrypoint curl "${IMAGE}" -fsSI https://dl.k8s.io/release/stable.txt > /dev/null
+
+      - name: Verify kubectl binary against official checksum
+        env:
+          EXPECTED: ${{ steps.expected.outputs.version }}
+        run: |
+          official=$(curl -fsSL "https://dl.k8s.io/release/${EXPECTED}/bin/linux/${ARCH}/kubectl.sha256")
+          actual=$(docker run --rm --entrypoint sha256sum "${IMAGE}" /usr/local/bin/kubectl | cut -d' ' -f1)
+          echo "official: ${official}"
+          echo "image:    ${actual}"
+          test "${official}" = "${actual}"
+
+      - name: Verify package versions (apk version rules)
+        run: |
+          docker run --rm -i --entrypoint sh "${IMAGE}" <<'EOF'
+          set -eu
+          echo "Alpine $(cat /etc/alpine-release)"
+          rc=0
+          for check in libssl3:3.5.10-r0 libcrypto3:3.5.10-r0 curl:8.23.0-r0 libcurl:8.23.0-r0 brotli-libs:1.2.1-r0; do
+            pkg=${check%%:*}
+            min=${check#*:}
+            installed=$(awk -v p="$pkg" '$0 == "P:" p {found=1} found && /^V:/ {print substr($0, 3); exit}' /lib/apk/db/installed)
+            result=$(apk version -t "$installed" "$min")
+            printf '%-12s installed=%-11s minimum=%-11s %s\n' "$pkg" "$installed" "$min" "$result"
+            [ "$result" = "<" ] && rc=1
+          done
+          exit $rc
+          EOF
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      - name: Trivy scan
+        run: |
+          mkdir -p reports
+          trivy image --download-db-only --no-progress
+          trivy version
+          trivy image --skip-db-update --no-progress --scanners vuln --image-src docker \
+            --format json -o reports/patched.json "${IMAGE}"
+          trivy image --skip-db-update --no-progress --scanners vuln --image-src docker \
+            --format table "${IMAGE}"
+          if [ "${KUBECTL_VERSION}" = "v1.36.4" ]; then
+            trivy image --skip-db-update --no-progress --scanners vuln --image-src remote \
+              --platform "linux/${ARCH}" --format json -o reports/baseline.json "${BASELINE_IMAGE}"
+          fi
+
+      - name: Compare findings
+        run: |
+          counts() {
+            jq -r '.Results[] | "| \(.Target) | \(.Type) | " + ([.Vulnerabilities[]?.Severity] | group_by(.) | map("\(.[0])=\(length)") | join(" ")) + " |"' "$1"
+          }
+          {
+            echo "## ${ARCH} / ${KUBECTL_VERSION:-default (stable)}"
+            echo "| Target | Type | Findings |"
+            echo "|---|---|---|"
+            counts reports/patched.json
+            if [ -f reports/baseline.json ]; then
+              echo
+              echo "### Baseline ${BASELINE_IMAGE} (same Trivy DB)"
+              echo "| Target | Type | Findings |"
+              echo "|---|---|---|"
+              counts reports/baseline.json
+              echo
+              echo "### Fixed by rebuild (CRITICAL/HIGH)"
+              echo "| CVE | Package | Baseline version | Fixed version | Severity |"
+              echo "|---|---|---|---|---|"
+              jq -r -n --slurpfile b reports/baseline.json --slurpfile p reports/patched.json '
+                ([$p[0].Results[].Vulnerabilities[]? | "\(.VulnerabilityID)|\(.PkgName)"]) as $remaining
+                | $b[0].Results[].Vulnerabilities[]?
+                | select(.Severity == "CRITICAL" or .Severity == "HIGH")
+                | select(("\(.VulnerabilityID)|\(.PkgName)") as $k | $remaining | index($k) | not)
+                | "| \(.VulnerabilityID) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "-") | \(.Severity) |"' | sort -u
+            fi
+            echo
+            echo "### Remaining CRITICAL/HIGH in built image"
+            echo "| CVE | Package | Installed | Fixed version | Type |"
+            echo "|---|---|---|---|---|"
+            jq -r '.Results[] | .Type as $t | .Vulnerabilities[]?
+              | select(.Severity == "CRITICAL" or .Severity == "HIGH")
+              | "| \(.VulnerabilityID) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "none") | \($t) |"' reports/patched.json | sort -u
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail on fixable CRITICAL/HIGH OS package findings
+        run: |
+          fixable=$(jq '[.Results[] | select(.Class == "os-pkgs") | .Vulnerabilities[]?
+            | select((.Severity == "CRITICAL" or .Severity == "HIGH") and (.FixedVersion // "") != "")] | length' reports/patched.json)
+          echo "fixable CRITICAL/HIGH OS findings: ${fixable}"
+          test "${fixable}" -eq 0
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trivy-${{ matrix.arch }}-${{ matrix.kubectl || 'default' }}
+          path: reports/
+          if-no-files-found: ignore
